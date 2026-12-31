@@ -1,6 +1,7 @@
-import test from 'node:test'
 import assert from 'node:assert/strict'
 import { expectationOrder, isDailyLimit, matchReceipt, sendOnce, checkMarkResponse } from './delivery-state.mjs'
+
+const { test } = process.env.VITEST ? await import('vitest') : await import('node:test')
 const base='https://www.zhipin.com'
 const response=(id,code)=>({url:()=>base+'/wapi/zpgeek/friend/add.json?jobId='+id,ok:()=>true,status:()=>200,json:async()=>({code})})
 test('exact job ID, not prefix or different origin',()=>{

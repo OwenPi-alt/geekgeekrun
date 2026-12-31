@@ -1,7 +1,8 @@
-import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { waitForJobPage } from './job-page-ready.mjs'
+
+const { test } = process.env.VITEST ? await import('vitest') : await import('node:test')
 
 const url = 'https://www.zhipin.com/web/geek/jobs'
 function fixture(steps) {
