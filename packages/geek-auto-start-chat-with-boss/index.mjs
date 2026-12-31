@@ -1,3 +1,6 @@
+import { expectationOrder, deliveryEvent, recordRunError, sendOnce, checkMarkResponse } from './delivery-state.mjs'
+import { refreshJobs, checkJobSelection } from './job-refresh.mjs'
+import { waitForJobPage } from './job-page-ready.mjs'
 import {
   sleep,
   sleepWithRandomDelay
@@ -181,11 +184,12 @@ export function setBrowserLaunchExhaustedHandler (handler) {
 /**
  * 起一次 Playwright Chromium 会话。
  *
- * 启动 + 初始化测试页是一个整体（15 秒总时限）：任一环节失败都抛出去交给退避。
+ * 启动 + 初始化测试页是一个整体（60 秒总时限）：任一环节失败都抛出去交给退避。
  * Playwright 自己管理临时 profile；不再手工 `mkdtemp`，也不需要 `browser.process()`。
  */
 async function launchBrowserOnce (executablePath) {
   return await launchBrowserWithInitTest({
+    timeoutMs: 60000,
     start: () =>
       initBrowser({
         browserType: 'chromium',
@@ -784,6 +788,7 @@ async function markJobAsNotSuitInRecommendPage (reasonCode) {
         )
         await confirmButtonProxy.click()
         const response = await saveResponsePromise
+        await checkMarkResponse(response)
         /**
          * scene=4&code=41&feedbackReason=&securityId=
          */
@@ -803,6 +808,7 @@ async function markJobAsNotSuitInRecommendPage (reasonCode) {
       await sleepWithRandomDelay(2500)
     }
   }
+  if (!result.chosenReasonInUi) throw Error('MARK_UNCONFIRMED')
   return result
 }
 
@@ -894,7 +900,7 @@ async function setFilterCondition (selectedFilters) {
             // unexpected condition
             continue
           }
-          await targetCityElJsHandle.click()
+          await refreshJobs(page, () => targetCityElJsHandle.click(), bossSite)
           await sleep(1000)
         }
       }
@@ -996,33 +1002,10 @@ async function setFilterCondition (selectedFilters) {
 }
 
 async function toRecommendPage (hooks) {
-  let userInfoPromise = page.waitForResponse((response) => {
-      if (bossSite.isUrl(response.url(), '/wapi/zpuser/wap/getUserInfo.json')) {
-        return true
-      }
-      return false
-    }, { timeout: 120 * 1000 }).then((res) => {
-      return res.json()
-    })
-  page.goto(recommendJobPageUrl, { timeout: 1 * 1000 }).catch(e => { void e })
-  await sleep(3000)
-  await page.waitForFunction(() => {
-    return document.readyState === 'complete'
-  }, null, { timeout: 120 * 1000 })
-  if (
-    bossSite.isSamePage(page.url(), '/web/common/403.html') ||
-    bossSite.isSamePage(page.url(), '/web/common/error.html')
-  ) {
-    throw new Error("ACCESS_IS_DENIED")
-  }
-
-  await page.waitForFunction(({ recommendJobPageUrl }) => {
-    return location.href.startsWith(recommendJobPageUrl) && document.readyState === 'complete'
-  }, { recommendJobPageUrl })
-
+  const needsExpect = normalizedJobSource.some(source => source.type === 'expect')
+  const userInfoResponse = await waitForJobPage(page, recommendJobPageUrl,
+    needsExpect ? USER_SET_EXPECT_JOB_ENTRIES_SELECTOR : '')
   hooks.pageLoaded?.call()
-
-  let userInfoResponse = await userInfoPromise
   await hooks.userInfoResponse?.promise({ userInfoResponse, browser })
   if (userInfoResponse?.code !== 0) {
     autoStartChatEventBus.emit('LOGIN_STATUS_INVALID', {
@@ -1061,8 +1044,9 @@ async function toRecommendPage (hooks) {
       }
       case 'expect': {
         await page.waitForSelector(USER_SET_EXPECT_JOB_ENTRIES_SELECTOR)
-        const allExpectJobEntryHandles = await page.$$(USER_SET_EXPECT_JOB_ENTRIES_SELECTOR)
-        allExpectJobEntryHandles.forEach((it, index) => {
+        const order = await expectationOrder(page, USER_SET_EXPECT_JOB_ENTRIES_SELECTOR,
+          isLlmJobFilterEnabled ? '' : expectJobTypeRegExpStr)
+        order.forEach(index => {
           computedSourceList.push({
             type: source.type,
             selector: `${USER_SET_EXPECT_JOB_ENTRIES_SELECTOR}:nth-child(${index + 1})`,
@@ -1194,19 +1178,7 @@ async function toRecommendPage (hooks) {
         if (onPageCurrentSourceIndex === currentSourceIndex) {
           // first navigation and can immediately start chat (recommend job)
         } else {
-          const sourceResponsePromise = page.waitForResponse(
-            response => {
-              if (
-                bossSite.isUrl(response.url(), '/wapi/zpgeek/pc/recommend/job/list.json') ||
-                bossSite.isUrl(response.url(), '/wapi/zpgeek/search/joblist.json')
-              ) {
-                return true
-              }
-              return false
-            }
-          )
-          await computedSourceList[currentSourceIndex].setToActiveSource()
-          await sourceResponsePromise
+          await refreshJobs(page, () => computedSourceList[currentSourceIndex].setToActiveSource(), bossSite)
           await storeStorage(page).catch(() => void 0)
           await sleepWithRandomDelay(2000)
           await waitForSageTimeOrJustContinue({
@@ -1216,7 +1188,9 @@ async function toRecommendPage (hooks) {
         }
         await sleepWithRandomDelay(1500)
         await setFilterCondition(filterCondition)
-        await sleep(1500) // TODO: accurately check if job list request sent and response received after set condition
+        await sleep(1500)
+        const selectedCity = filterCondition.cityList?.[0]
+        await checkJobSelection(page, computedSourceList[currentSourceIndex], selectedCity)
         await page.waitForFunction(() => {
           return !document.querySelector('.job-recommend-result .job-rec-loading')
         })
@@ -1526,6 +1500,7 @@ async function toRecommendPage (hooks) {
                     continue continueFind
                   }
                   // save the job detail info
+                  deliveryEvent('DETAIL_READ')
                   await hooks.jobDetailIsGetFromRecommendList?.promise(targetJobData)
 
                   //#region collect not suit reasons
@@ -2014,41 +1989,8 @@ async function toRecommendPage (hooks) {
           }
           // 兜底：上一轮的招呼弹窗若还开着，会挡住开聊按钮
           await closeChatGreetDialog(page)
-          /**
-           * 必须在点击之前创建 waitForResponse：mock 站点的响应是 120ms 级，
-           * 点击后再挂监听会错过响应，最终以 30s 超时收场。
-           */
-          const createAddFriendResponsePromise = () => page.waitForResponse(
-            response => {
-              if (
-                bossSite.isUrl(response.url(), '/wapi/zpgeek/friend/add.json') &&
-                response.url().includes(`jobId=${targetJobData.jobInfo.encryptId}`)
-              ) {
-                return true
-              }
-              return false
-            }
-          )
-          const waitAddFriendResponse = async (responsePromise = createAddFriendResponsePromise()) => {
-            const addFriendResponse = await responsePromise
-            await sleepWithRandomDelay(3000)
-            let res
-            try {
-              res = await addFriendResponse.json()
-              return res
-            }
-            catch(err) {
-              await sleep(2000)
-              if (bossSite.isSamePage(page.url(), '/web/geek/chat')) {
-                throw new Error('PAGE_JUMPED_TO_CHAT_PAGE')
-              }
-              else {
-                throw err
-              }
-            }
-          }
-          //#region click the chat button（监听已在上面创建）
-          const addFriendResponsePromise = createAddFriendResponsePromise()
+          if (!targetJobData.jobInfo.encryptId) throw new Error('JOB_SELECTION_CHANGED')
+          await checkJobSelection(page, computedSourceList[currentSourceIndex], selectedCity, targetJobData.jobInfo.encryptId)
           // 详情面板是吸顶内部滚动区：显式滚到顶部并让开聊按钮进入视口，
           // 避免 puppeteer 默认滚动把点击落到职位卡片上（模拟运行偶发 30s 超时）
           await startChatButtonProxy.evaluate((el) => {
@@ -2057,7 +1999,9 @@ async function toRecommendPage (hooks) {
             el.scrollIntoView({ block: 'center' })
           })
           await sleep(300)
-          await startChatButtonProxy.click()
+          const confirmations = new Set()
+          const send = button => sendOnce(page, bossSite.baseUrl, targetJobData.jobInfo.encryptId, button)
+          const receipt = await send(startChatButtonProxy)
           const waitAndHandleChatSuccess = async ({ hasGoToChatPage = false } = {}) => {
             await hooks.newChatStartup?.promise(
               targetJobData,
@@ -2107,9 +2051,9 @@ async function toRecommendPage (hooks) {
                 hooks
               })
               const confirmButton = await page.waitForSelector('.chat-block-dialog .chat-block-footer .sure-btn')
-              const nextResponsePromise = createAddFriendResponsePromise()
-              await confirmButton.click()
-              const nextRes = await waitAddFriendResponse(nextResponsePromise)
+              if (confirmations.has('remaining')) throw Error('JOB_PAGE_CHAT_UNCONFIRMED')
+              confirmations.add('remaining')
+              const nextRes = await send(confirmButton)
               await handleAddFriendResponse(nextRes)
             }
             else if (
@@ -2121,9 +2065,9 @@ async function toRecommendPage (hooks) {
                 hooks
               })
               const confirmButton = await page.waitForSelector(`xpath=//*[contains(@class, "chat-block-dialog")]//*[contains(@class, "chat-block-footer")]//*[contains(text(), "继续")]`)
-              const nextResponsePromise = createAddFriendResponsePromise()
-              await confirmButton.click()
-              const nextRes = await waitAddFriendResponse(nextResponsePromise)
+              if (confirmations.has('headhunter')) throw Error('JOB_PAGE_CHAT_UNCONFIRMED')
+              confirmations.add('headhunter')
+              const nextRes = await send(confirmButton)
               await handleAddFriendResponse(nextRes)
             }
             else if (
@@ -2139,26 +2083,15 @@ async function toRecommendPage (hooks) {
               throw new Error('STARTUP_CHAT_ERROR_DUE_TO_TODAY_CHANCE_HAS_USED_OUT')
             }
             else {
-              console.error(
-                JSON.stringify(res, null, 2)
-              )
+              console.error('STARTUP_CHAT_ERROR_WITH_UNKNOWN_ERROR')
               throw new Error('STARTUP_CHAT_ERROR_WITH_UNKNOWN_ERROR')
             }
           }
-          let res
           try {
-            res = await waitAddFriendResponse(addFriendResponsePromise)
-            await handleAddFriendResponse(res)
-          }
-          catch (err) {
-            if (err instanceof Error && err.message === 'PAGE_JUMPED_TO_CHAT_PAGE') {
-              await handleAddFriendResponse({
-                code: 0
-              }, { hasGoToChatPage: true })
-            }
-            else {
-              throw err
-            }
+            await handleAddFriendResponse(receipt, {hasGoToChatPage: bossSite.isSamePage(page.url(), '/web/geek/chat')})
+          } catch (err) {
+            if (err.message === 'STARTUP_CHAT_ERROR_DUE_TO_TODAY_CHANCE_HAS_USED_OUT') throw err
+            throw Error('JOB_PAGE_CHAT_UNCONFIRMED')
           }
         } catch (err) {
           if (err instanceof Error) {
@@ -2201,8 +2134,10 @@ async function toRecommendPage (hooks) {
       // 无人值守时宿主会把连续空转后的重扫放慢（见 worker 的 idle-tracker），
       // 未定义该钩子或未返回数字时保持原来的 20–50 秒随机。
       await sleep(resolveTraversalDelay(hooks.traversalCompleted?.call()))
-      await page.goto(recommendJobPageUrl)
-      await page.waitForLoadState('load')
+      const fresh = await waitForJobPage(page, recommendJobPageUrl, needsExpect ? USER_SET_EXPECT_JOB_ENTRIES_SELECTOR : '')
+      if (fresh.code !== 0 || fresh.zpData?.encryptUserId !== userInfoResponse.zpData?.encryptUserId) {
+        throw new Error('JOB_PAGE_ACCOUNT_CHANGED')
+      }
       currentSourceIndex = 0
     } else {
       hooks.noPositionFoundForCurrentJob?.call()
@@ -2260,6 +2195,7 @@ export async function mainLoop (hooks, options = {}) {
 
     // ;await browser.close()
   } catch (err) {
+    recordRunError(err)
     await closeBrowserWindow()
     throw err
   }

@@ -349,6 +349,7 @@ const runAutoChat = async () => {
   autoStartChatEventBus.once('LOGIN_STATUS_INVALID', () => {
   })
 
+  let failures: number[] = []
   while (true) {
     try {
       await mainLoop(hooks, { executablePath: browserExecutable.executablePath })
@@ -419,6 +420,26 @@ const runAutoChat = async () => {
         reportAutoChatSummary()
         process.exit(0)
         return
+      }
+      const now = Date.now()
+      failures = failures.filter(time => now - time < 600_000)
+      failures.push(now)
+      const reason = err instanceof Error ? err.message : ''
+      if (failures.length >= 3 || reason.startsWith('JOB_PAGE_')) {
+        await requestMessageBox({
+          type: 'warning',
+          message: reason === 'JOB_PAGE_CHAT_UNCONFIRMED'
+            ? '本次开聊或后续处理未确认，已停止自动重试'
+            : reason === 'JOB_PAGE_VERIFY_TIMEOUT'
+            ? '等待 BOSS 手动验证超时，未能返回职位页'
+            : '职位页面未就绪或十分钟内失败三次，已停止重启',
+          detail: reason === 'JOB_PAGE_CHAT_UNCONFIRMED'
+            ? '请先核对 BOSS 消息和今日额度，避免重复联系。'
+            : '请检查 BOSS 登录、安全验证和求职期望。处理后请手动重新开始任务。',
+          buttons: ['停止任务']
+        }).catch(() => null)
+        await finishWithReason('USER_STOPPED', { message: '职位页面未就绪或重试达到上限，任务已停止' })
+        break
       }
       console.log(
         `[Run core main] An internal error is caught, and browser will be restarted in ${rerunInterval}ms.`
